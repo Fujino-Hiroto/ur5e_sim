@@ -719,14 +719,18 @@ static std::string fmt_qend(const trajectory_msgs::msg::JointTrajectory& jt)
   return oss.str();
 }
 
+// Per-candidate evaluation result for best-of-K selection. Lower `cost` = better.
+struct CandEval { double cost; std::string detail; };
+
 // Plan up to `plan_samples` candidates from the current state, log each candidate,
-// then EXECUTE ONLY the best one.
-//   - fine_score == nullptr : select by smallest joint_travel (legacy).
-//   - fine_score != nullptr : select by predicted FINE Cartesian fraction (higher
-//       is better); ties (within 1e-3) broken by smaller joint_travel. This drives
-//       the COARSE IK-branch choice by the downstream FINE outcome (wrist-up branch
-//       reaches fraction=1.0; wrist-down stops short).
-// plan_samples=1 reproduces the old first-success behavior (FINE/DIRECT in OMPL modes).
+// then EXECUTE ONLY the best one (lowest cost).
+//   - cand_eval == nullptr : cost = joint_travel (legacy: shortest COARSE/FINE).
+//   - cand_eval != nullptr : caller scores each candidate by the *downstream FINE
+//       outcome* given the candidate's COARSE-goal joint state. Used to drive the
+//       COARSE IK-branch choice:
+//         hybrid       -> cost encodes "max FINE Cartesian fraction, then min travel"
+//         ompl_two_stage -> cost = coarse_travel + predicted FINE-OMPL travel (全体最短)
+// plan_samples=1 reproduces the old first-success behavior.
 static bool plan_and_execute_pose_with_retry(
     const rclcpp::Logger &logger,
     moveit::planning_interface::MoveGroupInterface &move_group,
@@ -737,7 +741,7 @@ static bool plan_and_execute_pose_with_retry(
     double sleep_sec,
     const rclcpp::Time& stamp,
     int plan_samples = 1,
-    std::function<double(const moveit::core::RobotState&)> fine_score = nullptr)
+    std::function<CandEval(double, const moveit::core::RobotState&)> cand_eval = nullptr)
 {
   if (max_tries < 1) max_tries = 1;
   if (sleep_sec < 0.0) sleep_sec = 0.0;
@@ -760,7 +764,8 @@ static bool plan_and_execute_pose_with_retry(
     moveit::planning_interface::MoveGroupInterface::Plan best_plan;
     bool have_best = false;
     double best_travel = 0.0, best_max_step = 0.0, best_plan_t = 0.0;
-    double best_fine_frac = -1.0;
+    double best_cost = 0.0;
+    std::string best_detail;
     int best_sample = -1;
 
     for (int s = 1; s <= plan_samples; ++s)
@@ -792,11 +797,11 @@ static bool plan_and_execute_pose_with_retry(
       traj_joint_travel_metrics(plan.trajectory_.joint_trajectory, travel_sum_rad, max_step_rad);
       const int n_pts = static_cast<int>(plan.trajectory_.joint_trajectory.points.size());
 
-      // Predict the downstream FINE Cartesian fraction for this candidate (dry-run,
-      // no execution): set a virtual start state at the candidate's COARSE-goal
-      // joint config and ask the caller-provided scorer.
-      double fine_frac = -1.0;
-      if (fine_score)
+      // Evaluate this candidate by the downstream FINE outcome (dry-run, no execution):
+      // set a virtual start state at the candidate's COARSE-goal joint config and ask
+      // the caller-provided scorer. Default cost = joint_travel (lower is better).
+      CandEval ev{travel_sum_rad, ""};
+      if (cand_eval)
       {
         const auto& cjt = plan.trajectory_.joint_trajectory;
         if (!cjt.points.empty())
@@ -807,39 +812,29 @@ static bool plan_and_execute_pose_with_retry(
           for (size_t k = 0; k < cjt.joint_names.size() && k < endp.size(); ++k)
             cand_state.setVariablePosition(cjt.joint_names[k], endp[k]);
           cand_state.update();
-          fine_frac = fine_score(cand_state);
+          ev = cand_eval(travel_sum_rad, cand_state);
         }
       }
 
       // Log every candidate so a post-hoc tool can see what was attempted.
       if (g_csv)
         g_csv->row(stamp, phase, "CAND", "PLANNED",
-                   0.0, fine_frac < 0.0 ? 0.0 : fine_frac, n_pts, 0.0,
-                   "try=" + std::to_string(i) + " sample=" + std::to_string(s) + " " +
+                   0.0, 0.0, n_pts, 0.0,
+                   "try=" + std::to_string(i) + " sample=" + std::to_string(s) +
+                   " cost=" + std::to_string(ev.cost) +
+                   (ev.detail.empty() ? "" : (" " + ev.detail)) + " " +
                    fmt_kv_metrics(plan_t_sec, 0.0, travel_sum_rad, max_step_rad, 0.0, 0.0,
-                                  fmt_qend(plan.trajectory_.joint_trajectory) +
-                                  " fine_frac=" + std::to_string(fine_frac)));
+                                  fmt_qend(plan.trajectory_.joint_trajectory)));
 
-      bool better = false;
-      if (!have_best)
-        better = true;
-      else if (fine_score)
-      {
-        // lexicographic: higher FINE fraction, tie (within 1e-3) -> smaller travel
-        if (fine_frac > best_fine_frac + 1e-3) better = true;
-        else if (std::fabs(fine_frac - best_fine_frac) <= 1e-3 && travel_sum_rad < best_travel) better = true;
-      }
-      else
-        better = (travel_sum_rad < best_travel);
-
-      if (better)
+      if (!have_best || ev.cost < best_cost)
       {
         have_best = true;
         best_plan = plan;
         best_travel = travel_sum_rad;
         best_max_step = max_step_rad;
         best_plan_t = plan_t_sec;
-        best_fine_frac = fine_frac;
+        best_cost = ev.cost;
+        best_detail = ev.detail;
         best_sample = s;
       }
     }
@@ -851,18 +846,19 @@ static bool plan_and_execute_pose_with_retry(
       continue;  // outer retry
     }
 
-    // --- select & execute the best candidate ---
+    // --- select & execute the best (lowest-cost) candidate ---
     if (g_csv)
       g_csv->row(stamp, phase, "SELECT", "OK",
-                 0.0, best_fine_frac < 0.0 ? 0.0 : best_fine_frac, 0, 0.0,
+                 0.0, 0.0, 0, 0.0,
                  "try=" + std::to_string(i) + " selected_sample=" + std::to_string(best_sample) +
                  " n_samples=" + std::to_string(plan_samples) +
-                 " select_by=" + std::string(fine_score ? "fine_fraction" : "joint_travel") +
-                 " fine_frac=" + std::to_string(best_fine_frac) + " " +
+                 " select_by=" + std::string(cand_eval ? "fine_outcome" : "joint_travel") +
+                 " cost=" + std::to_string(best_cost) +
+                 (best_detail.empty() ? "" : (" " + best_detail)) + " " +
                  fmt_kv_metrics(best_plan_t, 0.0, best_travel, best_max_step, 0.0, 0.0));
 
-    RCLCPP_INFO(logger, "%s: executing best-of-%d sample=%d (joint_travel=%.4f fine_frac=%.3f).",
-                phase.c_str(), plan_samples, best_sample, best_travel, best_fine_frac);
+    RCLCPP_INFO(logger, "%s: executing best-of-%d sample=%d (cost=%.4f joint_travel=%.4f).",
+                phase.c_str(), plan_samples, best_sample, best_cost, best_travel);
 
     move_group.setStartStateToCurrentState();  // undo any dry-run start-state changes
 
@@ -1336,6 +1332,10 @@ int main(int argc, char **argv)
   // false: joint_travel最小で選ぶ(旧挙動)。candidates>1 のときのみ有効。
   const bool coarse_select_by_fine =
       app_node->declare_parameter<bool>("coarse_select_by_fine_fraction", true);
+  // two_stage(FINE=OMPL)用: 各COARSE候補からFINE-OMPLを下見する回数(最短travelを採用)。
+  // coarse_plan_samples × これ = 全下見プラン数(例 5×5=25)。OMPLは確率的なので複数回引いて最短を取る。
+  const int coarse_fine_eval_samples =
+      app_node->declare_parameter<int>("coarse_fine_eval_samples", 3);
 
   const std::string fine_orient_mode =
       app_node->declare_parameter<std::string>("fine_orient_mode", "lookat");
@@ -1353,6 +1353,9 @@ int main(int argc, char **argv)
   const double fine_cart_jump_thresh  = app_node->declare_parameter<double>("fine_cartesian_jump_threshold", 0.0);
   const double fine_cart_min_fraction = app_node->declare_parameter<double>("fine_cartesian_min_fraction", 0.95);
   const bool   fine_cart_avoid_coll   = app_node->declare_parameter<bool>("fine_cartesian_avoid_collisions", true);
+  // OMPL-FINE/DIRECT 用 best-of-K（FINEがOMPLのとき有効）。選択基準=joint_travel最小(=最短化)。
+  // 既定1で従来の single-shot 挙動。Cartesian FINE(hybrid)には影響しない。
+  const int    fine_plan_samples      = app_node->declare_parameter<int>("fine_plan_samples", 1);
 
   const double view_cart_eef_step     = app_node->declare_parameter<double>("view_cartesian_eef_step", 0.001);
   const double view_cart_min_fraction = app_node->declare_parameter<double>("view_cartesian_min_fraction", 0.30);
@@ -1447,11 +1450,12 @@ int main(int argc, char **argv)
       return cleanup_and_exit(1);
     }
 
-    // best-of-K selection by predicted FINE fraction: build a "dry" FINE goal
-    // (pure look-at at the shot frame) so each COARSE candidate can be scored by the
-    // Cartesian fraction it would achieve toward the leaf (wrist-up branch reaches 1.0).
-    std::function<double(const moveit::core::RobotState&)> coarse_fine_score = nullptr;
-    if (coarse_select_by_fine && coarse_plan_samples > 1)
+    // best-of-K candidate evaluation for COARSE, driven by the downstream FINE.
+    // 下見ゴールは純look-at(候補非依存)を ee 表現で1回だけ用意。
+    //  - hybrid       : FINE=Cartesian -> cost = (fraction~1 ? coarse_travel : 大)。Cartesian下見は hybrid 専用。
+    //  - ompl_two_stage: FINE=OMPL(障害物回避) -> cost = coarse_travel + min FINE-OMPL travel(K回下見)。全体最短。
+    std::function<CandEval(double, const moveit::core::RobotState&)> coarse_cand_eval = nullptr;
+    if (coarse_plan_samples > 1)
     {
       geometry_msgs::msg::TransformStamped Tw_shot_pre;
       if (lookup_tf_blocking(tf_buffer, app_node, world_frame, fine_goal_frame, Tw_shot_pre, tf_timeout_sec))
@@ -1461,32 +1465,68 @@ int main(int argc, char **argv)
         geometry_msgs::msg::PoseStamped fine_dry_ee;
         if (convert_goal_pose_for_ee(tf_buffer, logger, camera_frame, ee_link, fine_dry_cam, fine_dry_ee))
         {
-          coarse_fine_score =
-              [&move_group, &tf_buffer, &logger, fine_dry_ee, tf_timeout_sec,
-               fine_cart_eef_step, fine_cart_jump_thresh, fine_cart_avoid_coll]
-              (const moveit::core::RobotState& cand) -> double
+          if (planning_mode == "hybrid" && coarse_select_by_fine)
           {
-            move_group.setStartState(cand);
-            geometry_msgs::msg::PoseStamped goal_ref;
-            if (!transform_pose_stamped(tf_buffer, logger, fine_dry_ee,
-                                        move_group.getPoseReferenceFrame(), goal_ref, tf_timeout_sec))
-              return -1.0;
-            std::vector<geometry_msgs::msg::Pose> wps{goal_ref.pose};
-            moveit_msgs::msg::RobotTrajectory tmp;
-            return move_group.computeCartesianPath(wps, fine_cart_eef_step,
-                                                   fine_cart_jump_thresh, tmp, fine_cart_avoid_coll);
-          };
+            coarse_cand_eval =
+                [&move_group, &tf_buffer, &logger, fine_dry_ee, tf_timeout_sec,
+                 fine_cart_eef_step, fine_cart_jump_thresh, fine_cart_avoid_coll]
+                (double coarse_travel, const moveit::core::RobotState& cand) -> CandEval
+            {
+              move_group.setStartState(cand);
+              geometry_msgs::msg::PoseStamped goal_ref;
+              if (!transform_pose_stamped(tf_buffer, logger, fine_dry_ee,
+                                          move_group.getPoseReferenceFrame(), goal_ref, tf_timeout_sec))
+                return {1e9, "fine_frac=ERR"};
+              std::vector<geometry_msgs::msg::Pose> wps{goal_ref.pose};
+              moveit_msgs::msg::RobotTrajectory tmp;
+              const double frac = move_group.computeCartesianPath(wps, fine_cart_eef_step,
+                                                                  fine_cart_jump_thresh, tmp, fine_cart_avoid_coll);
+              const double cost = (frac >= 0.999) ? coarse_travel : (1e6 + (1.0 - frac) * 1e3);
+              return {cost, "fine_frac=" + std::to_string(frac)};
+            };
+          }
+          else if (planning_mode == "ompl_two_stage")
+          {
+            const double dry_plan_time = (fine_planning_time < 3.0) ? fine_planning_time : 3.0;
+            coarse_cand_eval =
+                [&move_group, fine_dry_ee, ee_link, coarse_planning_time, dry_plan_time, coarse_fine_eval_samples]
+                (double coarse_travel, const moveit::core::RobotState& cand) -> CandEval
+            {
+              move_group.setPlanningTime(dry_plan_time);
+              double best_ft = -1.0;
+              for (int e = 0; e < coarse_fine_eval_samples; ++e)
+              {
+                move_group.setStartState(cand);
+                move_group.clearPoseTargets();
+                move_group.setPoseTarget(fine_dry_ee, ee_link);
+                moveit::planning_interface::MoveGroupInterface::Plan p;
+                if (move_group.plan(p) == moveit::core::MoveItErrorCode::SUCCESS)
+                {
+                  double tr = 0.0, ms = 0.0;
+                  traj_joint_travel_metrics(p.trajectory_.joint_trajectory, tr, ms);
+                  if (best_ft < 0.0 || tr < best_ft) best_ft = tr;
+                }
+              }
+              move_group.setPlanningTime(coarse_planning_time);  // restore for COARSE planning
+              if (best_ft < 0.0) return {1e9, "fine_ompl=FAIL"};
+              return {coarse_travel + best_ft,
+                      "fine_ompl_travel=" + std::to_string(best_ft) +
+                      " total=" + std::to_string(coarse_travel + best_ft)};
+            };
+          }
         }
       }
-      if (!coarse_fine_score)
-        RCLCPP_WARN(logger, "COARSE: FINE-fraction scorer unavailable -> fall back to joint_travel.");
+      const bool wanted = (planning_mode == "hybrid") ? coarse_select_by_fine
+                                                      : (planning_mode == "ompl_two_stage");
+      if (!coarse_cand_eval && wanted)
+        RCLCPP_WARN(logger, "COARSE: FINE-aware scorer unavailable -> fall back to joint_travel.");
     }
 
     if (!plan_and_execute_pose_with_retry(logger, move_group, coarse_goal_ee, ee_link,
                                           "COARSE",
                                           coarse_max_tries, coarse_retry_sleep_sec,
                                           app_node->get_clock()->now(),
-                                          coarse_plan_samples, coarse_fine_score))
+                                          coarse_plan_samples, coarse_cand_eval))
     {
       RCLCPP_ERROR(logger, "COARSE failed.");
       if (g_csv && g_csv->enabled)
@@ -1569,10 +1609,12 @@ int main(int argc, char **argv)
   if (fine_use_ompl)
   {
     const std::string phase = do_coarse ? "FINE" : "DIRECT";
+    // FINE=OMPL: best-of-K（fine_plan_samples）で joint_travel 最小を選ぶ（最短化・安定化）。
     fine_ok = plan_and_execute_pose_with_retry(logger, move_group, fine_goal_ee, ee_link,
                                                phase,
                                                1, 0.0,
-                                               app_node->get_clock()->now());
+                                               app_node->get_clock()->now(),
+                                               fine_plan_samples);
   }
   else
   {

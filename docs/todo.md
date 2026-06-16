@@ -52,11 +52,36 @@
    （OMPL は確率的なので単発比較は不可。N試行統計が本筋）。
 4. 既存手動結果（ur_slam_ws/results）の扱い（集約 or 自動再現）を決定。
 
+### 当面の計画（2026-06-17 更新, ユーザ方針）
+- **マージ保留**：`fix/floor-collision-z0`（床z0+ACM, FINE-fraction選択）は main に未マージのまま温存
+  （改善 vs 旧挙動の**比較実験・実験動画**を撮りたい可能性があるため）。
+- **次フェーズ＝OMPL-FINE系の安定化・最短化**（本実験より先に）：`ompl_two_stage` / `ompl_direct` の FINE=OMPL は
+  まだ single-shot。ここに best-of-K を適用して安定化＋最短化を試す（→ TODO-4）。
+- その後、うまく行った／切りの良いところで **本実験（A/B/C×noise）を時間の許す限り回し、卒研データ(ur_slam_ws/results)と比較**。
+
+### TODO-4: OMPL-FINE/DIRECT の安定化・最短化【2026-06-17 実装・比較済み】
+実装済み:
+- **FINE/DIRECT に best-of-K**（`fine_plan_samples`, 選択=joint_travel最小）。
+- **選択ロジックを統一コスト方式(CandEval, cost小ほど良)にリファクタ**し mode別評価:
+  - hybrid       : cost=(FINE Cartesian fraction≈1 ? coarse_travel : 大)。**Cartesian下見は hybrid 専用にgate**。
+  - ompl_two_stage: cost = coarse_travel + min(FINE-OMPL travel, K回下見)。**全体最短**（`coarse_fine_eval_samples`, 既定3）。
+  ※ two_stage で Cartesian下見を使うのは誤り（OMPLは障害物を回り込めるのに直線無障害を要求してしまう）→ 修正済。
+
+比較結果（two_stage, FINE-OMPL aware, フル再起動）:
+- single-shot(samples=1) vs best-of-5: 成功 2/5→4/5(失敗1はTF flake)、FINE計画失敗 3→0、FINE travel 平均 21.4→12.9、exec 61→36s。**best-of-K は明確に有効**。
+- `coarse_fine_eval_samples` **3 vs 5**: 合計travel 20.9 vs 20.6（**差なし**）、計画オーバーヘッド 13.3s vs **19.3s**（増）。→ **eval を3超に増やす価値は薄い（収穫逓減）。既定3が妥当**。
+- 残存課題: **FINE-OMPL の実行失敗(-4)**が稀に出る（plan成功→exec abort）。対策候補=FINE に exec失敗リトライ(max_tries>1) / 実行前の妥当性チェック。
+- hybrid(FINE=Cartesian)は 5/5・µm・-4なしで段違いに安定。卒論の hybrid vs ompl 比較ではこの安定性差自体が論点。
+
+未着手候補: `max_joint_step`閾値で跳び除外(なめらか化), OMPL最適化planner(RRT*等), ジャークスコア。
+
 ### 将来マイルストーン
+- **評価指標の追加**：クリアランス性（障害物との最小距離）・ジャーク性（なめらかさ）を計測・記録できるようにする。
+- **軌跡可視化 GUI**：シミュレーション環境上に 10 試行分の軌跡を重ねて表示するアプリ（比較・動画用）。
 - **知覚駆動の `leaf_target` 推定**（現状は人手の static_transform_publisher で葉位置を事前付与）。
   RGB-D/点群から葉をセグメンテーションし **葉の中心＋法線（正面方向）を推定して `leaf_target` を動的算出** する知覚ノードを追加。
   leaf5 は `leaf_target` TF を読むだけなので **static publisher を知覚ノードに差し替えるだけのドロップイン交換**で移行可能（leaf5 無改修）。
-  → 計画パイプライン安定化（上記1〜3）の **後** に着手。先に入れるとゴールが揺れて計画の評価ができなくなるため。
+  → 計画パイプライン安定化の **後** に着手。先に入れるとゴールが揺れて計画の評価ができなくなるため。
 
 ---
 
