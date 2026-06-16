@@ -21,6 +21,7 @@
 #include <rclcpp/executors/multi_threaded_executor.hpp>
 #include <functional>
 #include <cmath>
+#include <array>
 #include <moveit/robot_state/robot_state.h>
 #include <trajectory_msgs/msg/joint_trajectory_point.hpp>
 #include <moveit_msgs/msg/robot_trajectory.hpp>
@@ -150,7 +151,9 @@ struct CsvLogger
       if (need_header)
       {
         ofs << "iso8601_utc,unix_ms,ros_time_sec,run_id,phase,event,status,"
-               "eef_step,fraction,points,last_t_sec,detail\n";
+               "eef_step,fraction,points,last_t_sec,"
+               "sample,plan_t,exec_t,joint_travel,max_joint_step,"
+               "clearance_min,jerk_rms,jerk_max,ee_jerk_rms,ee_jerk_max,pos_err_m,ang_err_deg,detail\n";
         header_written = true;
         if (flush_each) ofs.flush();
       }
@@ -179,6 +182,21 @@ struct CsvLogger
     {
       const std::string safe_detail = csv_escape_field(detail);
 
+      // Promote known "key=value" tokens from `detail` into dedicated columns for
+      // readability / easy pandas parsing. Token must start at string-start or after
+      // a space (so "selected_sample=" / "max_joint_step=" don't false-match "sample="
+      // / "joint_step="). Value runs to the next space.
+      auto field = [&](const char* key) -> std::string {
+        const std::string pat = std::string(key) + "=";
+        size_t pos = detail.find(pat);
+        while (pos != std::string::npos && pos != 0 && detail[pos - 1] != ' ')
+          pos = detail.find(pat, pos + 1);
+        if (pos == std::string::npos) return "";
+        size_t b = pos + pat.size(), e = b;
+        while (e < detail.size() && detail[e] != ' ') ++e;
+        return detail.substr(b, e - b);
+      };
+
       ofs << iso8601_utc_now() << ","
           << unix_ms_now() << ","
           << std::fixed << std::setprecision(6) << ros_now.seconds() << ","
@@ -190,6 +208,18 @@ struct CsvLogger
           << std::fixed << std::setprecision(6) << fraction << ","
           << points << ","
           << std::fixed << std::setprecision(6) << last_t_sec << ","
+          << field("sample") << ","
+          << field("plan_t") << ","
+          << field("exec_t") << ","
+          << field("joint_travel") << ","
+          << field("max_joint_step") << ","
+          << field("clearance_min") << ","
+          << field("jerk_rms") << ","
+          << field("jerk_max") << ","
+          << field("ee_jerk_rms") << ","
+          << field("ee_jerk_max") << ","
+          << field("pos_err_m") << ","
+          << field("ang_err_deg") << ","
           << "\"" << safe_detail << "\""
           << "\n";
       if (flush_each) ofs.flush();
@@ -386,6 +416,100 @@ static std::string fmt_kv_metrics(double plan_t_sec,
   if (!extra.empty())
     oss << " " << extra;
   return oss.str();
+}
+
+// Smoothness (jerk) metrics over a (time-parameterized) trajectory.
+//  - joint-space jerk = d(accel)/dt (from accelerations; fallback 3rd diff of positions)
+//  - EE-space jerk    = |d^3(EE_pos)/dt^3| via FK + successive finite differences
+// Reports RMS and max for both. Best-effort; 0 if not computable.
+static void compute_jerk_metrics(const trajectory_msgs::msg::JointTrajectory& jt,
+                                 const moveit::core::RobotModelConstPtr& model,
+                                 const std::string& ee_link,
+                                 double& jerk_rms, double& jerk_max,
+                                 double& ee_jerk_rms, double& ee_jerk_max)
+{
+  jerk_rms = jerk_max = ee_jerk_rms = ee_jerk_max = 0.0;
+  const auto& pts = jt.points;
+  const size_t N = pts.size();
+  const size_t nj = jt.joint_names.size();
+  if (N < 4 || nj == 0) return;
+  auto tsec = [&](size_t k){ return rclcpp::Duration(pts[k].time_from_start).seconds(); };
+
+  // ---- joint-space ----
+  bool have_acc = true;
+  for (size_t k = 0; k < N; ++k) if (pts[k].accelerations.size() != nj) { have_acc = false; break; }
+  {
+    double sumsq = 0.0; long cnt = 0;
+    if (have_acc)
+    {
+      for (size_t k = 1; k < N; ++k)
+      {
+        const double dt = tsec(k) - tsec(k - 1); if (dt <= 1e-9) continue;
+        for (size_t j = 0; j < nj; ++j)
+        {
+          const double jk = (pts[k].accelerations[j] - pts[k - 1].accelerations[j]) / dt;
+          sumsq += jk * jk; jerk_max = std::max(jerk_max, std::fabs(jk)); ++cnt;
+        }
+      }
+    }
+    else
+    {
+      for (size_t k = 2; k + 1 < N; ++k)
+      {
+        const double dt = (tsec(k + 1) - tsec(k - 2)) / 3.0; if (dt <= 1e-9) continue;
+        for (size_t j = 0; j < nj && j < pts[k].positions.size(); ++j)
+        {
+          const double jk = (pts[k + 1].positions[j] - 3.0 * pts[k].positions[j]
+                             + 3.0 * pts[k - 1].positions[j] - pts[k - 2].positions[j]) / (dt * dt * dt);
+          sumsq += jk * jk; jerk_max = std::max(jerk_max, std::fabs(jk)); ++cnt;
+        }
+      }
+    }
+    if (cnt > 0) jerk_rms = std::sqrt(sumsq / cnt);
+  }
+
+  // ---- EE-space ----
+  if (model && !ee_link.empty() && model->hasLinkModel(ee_link))
+  {
+    moveit::core::RobotState rs(model);
+    rs.setToDefaultValues();
+    std::vector<std::array<double, 3>> p(N);
+    for (size_t k = 0; k < N; ++k)
+    {
+      for (size_t j = 0; j < nj && j < pts[k].positions.size(); ++j)
+        rs.setVariablePosition(jt.joint_names[j], pts[k].positions[j]);
+      rs.update();
+      const auto& T = rs.getGlobalLinkTransform(ee_link);
+      p[k] = { T.translation().x(), T.translation().y(), T.translation().z() };
+    }
+    auto deriv = [&](const std::vector<std::array<double, 3>>& f){
+      std::vector<std::array<double, 3>> d(f.size(), {0, 0, 0});
+      for (size_t k = 1; k < f.size(); ++k)
+      {
+        double dt = tsec(k) - tsec(k - 1); if (dt <= 1e-9) dt = 1e-9;
+        for (int c = 0; c < 3; ++c) d[k][c] = (f[k][c] - f[k - 1][c]) / dt;
+      }
+      return d;
+    };
+    const auto vel = deriv(p), acc = deriv(vel), jrk = deriv(acc);
+    double sumsq = 0.0; long cnt = 0;
+    for (size_t k = 3; k < N; ++k)  // skip first samples (finite-diff warm-up)
+    {
+      const double m = std::sqrt(jrk[k][0] * jrk[k][0] + jrk[k][1] * jrk[k][1] + jrk[k][2] * jrk[k][2]);
+      sumsq += m * m; ee_jerk_max = std::max(ee_jerk_max, m); ++cnt;
+    }
+    if (cnt > 0) ee_jerk_rms = std::sqrt(sumsq / cnt);
+  }
+}
+
+// Append jerk metrics as "key=value" tokens (auto-promoted to CSV columns).
+static std::string fmt_jerk(double jr, double jm, double er, double em)
+{
+  std::ostringstream o;
+  o << std::fixed << std::setprecision(4)
+    << "jerk_rms=" << jr << " jerk_max=" << jm
+    << " ee_jerk_rms=" << er << " ee_jerk_max=" << em;
+  return o.str();
 }
 
 // Look-at pose builder: +Z points to target
@@ -889,11 +1013,15 @@ static bool plan_and_execute_pose_with_retry(
     }
     catch (...) { /* swallow */ }
 
+    double jr = 0, jm = 0, er = 0, em = 0;
+    compute_jerk_metrics(best_plan.trajectory_.joint_trajectory, move_group.getRobotModel(),
+                         ee_link_for_target, jr, jm, er, em);
     if (g_csv)
       g_csv->row(stamp, phase, "TRY", "SUCCESS",
                  0.0, 0.0, 0, 0.0,
                  "try=" + std::to_string(i) + " selected_sample=" + std::to_string(best_sample) + " " +
-                 fmt_kv_metrics(best_plan_t, exec_t_sec, best_travel, best_max_step, perr, aerr));
+                 fmt_kv_metrics(best_plan_t, exec_t_sec, best_travel, best_max_step, perr, aerr,
+                                fmt_jerk(jr, jm, er, em)));
     return true;
   }
   return false;
@@ -1130,10 +1258,13 @@ static bool execute_cartesian_to_pose(
     aerr = quat_angle_deg(now_ps.pose.orientation, goal_ee.pose.orientation);
   }
   catch (...) { /* swallow */ }
+  double jr = 0, jm = 0, er = 0, em = 0;
+  compute_jerk_metrics(jt_after, move_group.getRobotModel(), ee_link, jr, jm, er, em);
   if (g_csv)
     g_csv->row(stamp, "FINE", "EXECUTE", "SUCCESS",
                eef_step, fraction, static_cast<int>(jt_after.points.size()), last_t_after,
-               fmt_kv_metrics(cart_t_sec, exec_t_sec, travel_sum_rad, max_step_rad, perr, aerr));
+               fmt_kv_metrics(cart_t_sec, exec_t_sec, travel_sum_rad, max_step_rad, perr, aerr,
+                              fmt_jerk(jr, jm, er, em)));
   return true;
 }
 
