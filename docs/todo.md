@@ -9,9 +9,54 @@
 - [x] CMakeLists.txt を実際のファイル配置に合わせて修正・ビルド確認済み
 - [x] leaf1〜4 を `src/ur_slam_tools/src/_archive/` に移動済み（削除ではなくアーカイブ）
 - [x] 不要ファイルの削除（go_to_leaf.cpp / pointcloud_noiser.py / scripts/ / leaf4_moveit_kinematics.yaml）
-- [ ] TODO-1: run_bench.sh
-- [ ] TODO-2: leaf5 条件C実装（seed_joints モード）
+- [x] TODO-1: run_bench.sh **実装済み**（ただし end-to-end 未成功・未評価。後述）
+- [x] route1: OctoMap 取り込み **配線済み**（`sensors_3d.yaml`。新規実装は不要・後述）
+- [x] TODO-2: COARSE best-of-K 計画（**FINE fraction で選択**）✅実装＆検証済み（IKブランチ2分岐→FINE精度劣化を解消。5/5 fraction=1.0・µm。詳細は下記）
+- [x] 床コリジョン修正（上面 z=0 + base↔床ACM）✅ 肘-地面衝突/COARSE -4 を解消（commit 60ac561）
 - [ ] TODO-3: analyze_bench.py
+
+---
+
+## 現状サマリー（2026-06-16 再評価 / 基準ワークスペース確定）
+
+- **正規ワークスペース = `/home/fujino/ur5e_sim`**（UR系3パッケージ・install健全・Gazebo起動可）。
+  `~/workspaces/ur_slam_ws` は `Universal_Robots_ROS2_*` が src ごと欠落しリンク切れで起動不可。
+- **卒研の実評価データ（成功CSV＋寄与分析）は `ur_slam_ws/results` 側**（2026-01月・手動実行・`world_frame=world`）。
+  ur5e_sim/results には 4/10 の自動bench失敗ログのみ。
+- **run_bench.sh**: 実装済みだが 4/10 の試行は全て SKIP/FAIL（SUCCESS=0）。
+  bench 仕様は `world_frame=base_link`、失敗は COARSE `CONTROL_FAILED(-4)` / FINE `PLANNING_FAILED(-2)`。
+  ※bench はまだ正式評価していないため、現時点で未成功は問題視しない。
+- **route1 = 既に稼働中**: `ur_moveit_config/config/sensors_3d.yaml` が
+  `PointCloudOctomapUpdater` を `point_cloud_topic: /planning_cloud` で構成し、
+  `ur5e_moveit.launch.py → ur_moveit.launch.py` の move_group に注入済み。
+  → 起動中に `/octomap_*`・`/moveit/filtered_cloud`・`/monitored_planning_scene` が publish される。
+- **点群の実測（2026-06-16・首振り中）**:
+  `/planning_cloud`・`/cloud_obstacles` とも frame_id=`world`、約 0.33 / 0.6 Hz。
+  両者 world 固定のため OctoMap 取り込みに TF 変換は不要。
+
+### 追記（2026-06-17 ライブ検証）
+- **clean / hybrid / `world_frame=world` で coarse_to_fine が end-to-end 成功**（COARSE→FINE→VIEW 完走, exit=0）。
+  → 4/10 bench 全滅は本質不具合ではなく **`world_frame=base_link` の設定差**が主因の可能性大。アーム動作自体は ur5e_sim で動く。
+- ただし **FINE が fraction=0.795 で止まり、葉手前 5.6cm / 24° ずれ**（卒研 hybrid は fraction=1.0・pos_err 12µm）。
+- **原因＝COARSE終端の IK ブランチ2分岐**（同一ポーズ・別関節解）。手首姿勢クラスにより FINE Cartesian の通り方が変わる
+  （悪クラス→fraction削れ、良クラス→1.0）。COARSE は `setPoseTarget`（ポーズのみ固定／関節未固定）のため分岐する。
+  ※「ゴール固定」はタスク空間の話で、**関節空間は未固定**。
+
+### 方向性（差分・優先順）
+1. **TODO-2（COARSE 関節固定 / seed_joints）を最優先に格上げ**。`setJointValueTarget`等で良ブランチに固定し
+   fraction=1 を安定再現。これでアプローチ精度回復＋全ランが定義上比較可能になる（IK分岐はゴールが静的でも知覚駆動でも残るので独立に必要）。
+   - 補助: COARSE終端の関節6値を CSV に追加ログ → 2クラスタを実データで可視化（軽量・分類はこの6値で足りる。rosbagは不要）。
+2. route1 の **動作確認・チューニング**（octomap_resolution / max_range / cloud_gate 連動、衝突回避への寄与）。
+   FINE 劣化への octomap 寄与切り分けは `fine_cartesian_avoid_collisions` on/off で（COARSE終端ポーズは同一なので within-session 比較で十分）。
+3. 再現性ある計測基盤: rosbag で `/planning_cloud`(+TF) を固定 → run_bench を N 試行 → TODO-3(analyze_bench.py) で**分布比較**
+   （OMPL は確率的なので単発比較は不可。N試行統計が本筋）。
+4. 既存手動結果（ur_slam_ws/results）の扱い（集約 or 自動再現）を決定。
+
+### 将来マイルストーン
+- **知覚駆動の `leaf_target` 推定**（現状は人手の static_transform_publisher で葉位置を事前付与）。
+  RGB-D/点群から葉をセグメンテーションし **葉の中心＋法線（正面方向）を推定して `leaf_target` を動的算出** する知覚ノードを追加。
+  leaf5 は `leaf_target` TF を読むだけなので **static publisher を知覚ノードに差し替えるだけのドロップイン交換**で移行可能（leaf5 無改修）。
+  → 計画パイプライン安定化（上記1〜3）の **後** に着手。先に入れるとゴールが揺れて計画の評価ができなくなるため。
 
 ---
 
@@ -29,17 +74,43 @@
 
 ---
 
-## TODO-2: `coarse_to_fine_go_to_leaf5.cpp` への条件C用修正
+## TODO-2: COARSE best-of-K 計画（FINE fraction で選択）【2026-06-17 実装＆検証完了 ✅】
 
-`fine_orient_mode:="seed_joints"` を新たに追加:
-- COARSE 到達後の関節状態を `std::vector<double>` で保存
-- FINE フェーズで `move_group.setJointValueTarget()` を使いシードとして渡す
-- 既存モードへの影響ゼロ・最小限の変更で実装
+**方針変更**: 元案（FINE で seed_joints）は FINE 連続性のみで COARSE のブランチ選択を制御できないため、
+**COARSE 側で best-of-K 選択**に再定義（ユーザ提案）。
 
-実装箇所:
-1. COARSE 成功後に `move_group.getCurrentState()` で関節値を取得・保存
-2. FINE フェーズで `fine_orient_mode == "seed_joints"` の分岐を追加
-3. `setJointValueTarget` でゴールを関節空間で指定
+実装（`coarse_to_fine_go_to_leaf5.cpp` / `plan_and_execute_pose_with_retry`）:
+- COARSE を **K回計画（実行はしない）→ 各候補の joint_travel・max_joint_step・qend(終端関節6値) を CSV ログ
+  → joint_travel 最小の候補のみ実行**。
+- 新パラメータ `coarse_plan_samples`（既定 5、1で旧 first-success 挙動）。
+- CSV イベント追加: `CAND/PLANNED`（候補ごと, detail に `sample= joint_travel= max_joint_step= qend=[..]`）、
+  `SELECT/OK`（採用 sample）。最終実行は従来どおり `TRY/SUCCESS`。
+- 計画は安価(~0.1s)・実行(~50s)は1本のみなので K=5 でも +1s 程度。
+- ビルド確認済み（`colcon build --packages-select ur_slam_tools` OK）。
+
+検証結果（2026-06-17, clean/hybrid/world_frame=world, 毎回フル再起動×5, 観察併用）:
+| RUN | 手首(観察) | wrist_1(正規化) | FINE fraction | pos_err |
+|---|---|---|---|---|
+| 2,5 | 上 | ≈ −1.4 | **1.000** | 8–10µm |
+| 1,3 | 下 | ≈ +1.5 | **0.78–0.80** | 5–6cm |
+| 4   | （COARSE実行 -4 失敗, travel≈19.3 の異常分岐） | +3.07 | — | — |
+
+**確定事項**:
+- **COARSE の手首姿勢が FINE 精度を決める**（ユーザ仮説どおり）。判別器は **wrist_1**：≈−1.4(負/上)=良(fraction1.0)、≈+1.5(正/下)=悪(0.79)。2解は約2.9rad の手首フリップ（＝345度問題）。
+- **joint_travel 最小での選択は誤り**（min-travel 7.37 でも“下”を引き 0.795）。travel は良/悪を分けない。
+- 単発(samples=1)では“上/下”がランダムに出る（5回中 上2/下2/失敗1）。
+
+**最終実装（採用）**:
+- COARSE を K 回計画（実行せず）→ **各候補の終端関節姿勢を仮の開始状態にして FINE の `computeCartesianPath` fraction を試算（dry-run, 実行なし）**。
+- 選択 = **FINE fraction 最大**、同点(±1e-3)は **joint_travel 最小**（辞書式）。`fine_score==nullptr` なら旧 joint_travel 選択にフォールバック。
+- 新パラメータ: `coarse_plan_samples`(既定5), `coarse_select_by_fine_fraction`(既定true, candidates>1で有効)。
+- 下見ゴールは純look-at(候補非依存)。CSV: `CAND/PLANNED` に `fine_frac=`、`SELECT/OK` に `select_by= fine_frac=`。
+
+**検証（2026-06-17, 床z0+ACM併用, フル再起動×5）**: **5/5 で FINE fraction=1.000・pos_err 8–13µm**。
+各回 5候補中の fraction=1.0 群から travel 最小を自動選択（例: RUN1 候補[0.70,1.0,1.0,0.70,1.0]→travel最小の1.0=sample2 を実行）。
+※以前 single-shot で出ていた “下”分岐(0.79/5–6cm)・COARSE -4 はいずれも解消。
+
+将来オプション: 知覚駆動 leaf_target でもそのまま有効（下見ゴールを毎回算出するだけ）。seed_joints(IKシード)は別途温存。
 
 ---
 
