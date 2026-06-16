@@ -332,24 +332,16 @@ for i in $(seq 1 "$N_TRIALS"); do
     fi
   fi
 
-  # --- 2.5. Collision object (floor) ---
+  # --- 2.5. Collision object (floor: top at z=0 = 実地面, + base↔床 ACM) ---
+  # 旧実装は床上面 z=-0.09 で実地面(z=0)より10cm低く、肘が地面に突っ込んでいた。
+  # ヘルパが床(上面z=0)を追加し、現在のACMを読み出して base↔床のみ許可で書き戻す。
   if $TRIAL_OK; then
-    log "[INFO] Loading floor collision from Rviz_floor.scene..."
-    ros2 service call /apply_planning_scene moveit_msgs/srv/ApplyPlanningScene "{
-      scene: {
-        is_diff: true,
-        world: {
-          collision_objects: [{
-            id: 'Box_0',
-            header: {frame_id: 'world'},
-            primitives: [{type: 1, dimensions: [4.0, 4.0, 0.02]}],
-            primitive_poses: [{position: {x: 0.0, y: 0.0, z: -0.1}}],
-            operation: 0
-          }]
-        }
-      }
-    }" > /dev/null 2>&1
-    log "[INFO] Floor collision added."
+    log "[INFO] Adding floor collision (top z=0) + base ACM via helper..."
+    if python3 "$WS_ROOT/scripts/set_floor_z0_acm.py" > /dev/null 2>&1; then
+      log "[INFO] Floor collision added."
+    else
+      log "[WARN] floor helper failed (continuing)."
+    fi
   fi
 
   # --- 3. RTAB-Map ---
