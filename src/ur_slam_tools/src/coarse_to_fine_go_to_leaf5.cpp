@@ -22,7 +22,10 @@
 #include <functional>
 #include <cmath>
 #include <array>
+#include <limits>
 #include <moveit/robot_state/robot_state.h>
+#include <moveit/planning_scene/planning_scene.h>
+#include <moveit_msgs/srv/get_planning_scene.hpp>
 #include <trajectory_msgs/msg/joint_trajectory_point.hpp>
 #include <moveit_msgs/msg/robot_trajectory.hpp>
 
@@ -153,7 +156,7 @@ struct CsvLogger
         ofs << "iso8601_utc,unix_ms,ros_time_sec,run_id,phase,event,status,"
                "eef_step,fraction,points,last_t_sec,"
                "sample,plan_t,exec_t,joint_travel,max_joint_step,"
-               "clearance_min,jerk_rms,jerk_max,ee_jerk_rms,ee_jerk_max,pos_err_m,ang_err_deg,detail\n";
+               "clearance_min,clearance_mean,jerk_rms,jerk_max,ee_jerk_rms,ee_jerk_max,pos_err_m,ang_err_deg,detail\n";
         header_written = true;
         if (flush_each) ofs.flush();
       }
@@ -214,6 +217,7 @@ struct CsvLogger
           << field("joint_travel") << ","
           << field("max_joint_step") << ","
           << field("clearance_min") << ","
+          << field("clearance_mean") << ","
           << field("jerk_rms") << ","
           << field("jerk_max") << ","
           << field("ee_jerk_rms") << ","
@@ -509,6 +513,54 @@ static std::string fmt_jerk(double jr, double jm, double er, double em)
   o << std::fixed << std::setprecision(4)
     << "jerk_rms=" << jr << " jerk_max=" << jm
     << " ee_jerk_rms=" << er << " ee_jerk_max=" << em;
+  return o.str();
+}
+
+// Given a prebuilt planning scene (octomap + floor + ACM snapshot), compute the
+// robot<->obstacle distance at each trajectory waypoint and return min & mean.
+// distanceToCollision() is ACM-aware (base<->floor allowed) and excludes self.
+// Best-effort: leaves cmin/cmean = -1 on failure.
+static void compute_clearance(const planning_scene::PlanningScenePtr& scene,
+                              const trajectory_msgs::msg::JointTrajectory& jt,
+                              double& cmin, double& cmean)
+{
+  cmin = cmean = std::nan("");   // NaN = "not computed" (distinct from a real negative clearance)
+  if (!scene || jt.points.empty()) return;
+  try
+  {
+    moveit::core::RobotState& st = scene->getCurrentStateNonConst();
+    const size_t nj = jt.joint_names.size();
+    double mn = std::numeric_limits<double>::max(), sum = 0.0; long cnt = 0;
+    for (const auto& pt : jt.points)
+    {
+      for (size_t j = 0; j < nj && j < pt.positions.size(); ++j)
+        st.setVariablePosition(jt.joint_names[j], pt.positions[j]);
+      st.update();
+      // Unpadded geometric distance robot<->world (m), ACM-aware (base<->floor allowed).
+      // Negative = penetration in the collision model = the "most dangerous" signal -> keep it.
+      double d = scene->distanceToCollisionUnpadded(st);
+      if (!std::isfinite(d) || d > 1e3) d = 1e3;           // "no nearby obstacle" cap
+      mn = std::min(mn, d); sum += d; ++cnt;
+    }
+    if (cnt > 0) { cmin = mn; cmean = sum / cnt; }
+  }
+  catch (...) { cmin = cmean = std::nan(""); }
+}
+
+// Clearance evaluator injected into the motion helpers: (trajectory) -> (min, mean).
+using ClearanceFn = std::function<void(const trajectory_msgs::msg::JointTrajectory&, double&, double&)>;
+
+// Build "clearance_min=.. clearance_mean=.." (empty if evaluator absent/failed).
+static std::string eval_clearance_kv(const ClearanceFn& fn,
+                                     const trajectory_msgs::msg::JointTrajectory& jt)
+{
+  if (!fn) return "";
+  double cmn = std::nan(""), cme = std::nan("");
+  fn(jt, cmn, cme);
+  if (std::isnan(cmn)) return "";   // only suppress "not computed"; negative is a real (danger) value
+  std::ostringstream o;
+  o << std::fixed << std::setprecision(4)
+    << " clearance_min=" << cmn << " clearance_mean=" << cme;
   return o.str();
 }
 
@@ -865,7 +917,8 @@ static bool plan_and_execute_pose_with_retry(
     double sleep_sec,
     const rclcpp::Time& stamp,
     int plan_samples = 1,
-    std::function<CandEval(double, const moveit::core::RobotState&)> cand_eval = nullptr)
+    std::function<CandEval(double, const moveit::core::RobotState&)> cand_eval = nullptr,
+    ClearanceFn clearance_fn = nullptr)
 {
   if (max_tries < 1) max_tries = 1;
   if (sleep_sec < 0.0) sleep_sec = 0.0;
@@ -1016,12 +1069,13 @@ static bool plan_and_execute_pose_with_retry(
     double jr = 0, jm = 0, er = 0, em = 0;
     compute_jerk_metrics(best_plan.trajectory_.joint_trajectory, move_group.getRobotModel(),
                          ee_link_for_target, jr, jm, er, em);
+    const std::string extra = fmt_jerk(jr, jm, er, em) +
+                              eval_clearance_kv(clearance_fn, best_plan.trajectory_.joint_trajectory);
     if (g_csv)
       g_csv->row(stamp, phase, "TRY", "SUCCESS",
                  0.0, 0.0, 0, 0.0,
                  "try=" + std::to_string(i) + " selected_sample=" + std::to_string(best_sample) + " " +
-                 fmt_kv_metrics(best_plan_t, exec_t_sec, best_travel, best_max_step, perr, aerr,
-                                fmt_jerk(jr, jm, er, em)));
+                 fmt_kv_metrics(best_plan_t, exec_t_sec, best_travel, best_max_step, perr, aerr, extra));
     return true;
   }
   return false;
@@ -1042,7 +1096,8 @@ static bool execute_cartesian_to_pose(
     double vel_scale,
     double acc_scale,
     double p0_warn_rad,
-    const rclcpp::Time& stamp)
+    const rclcpp::Time& stamp,
+    ClearanceFn clearance_fn = nullptr)
 {
   move_group.setStartStateToCurrentState();
   move_group.clearPoseTargets();
@@ -1260,11 +1315,11 @@ static bool execute_cartesian_to_pose(
   catch (...) { /* swallow */ }
   double jr = 0, jm = 0, er = 0, em = 0;
   compute_jerk_metrics(jt_after, move_group.getRobotModel(), ee_link, jr, jm, er, em);
+  const std::string extra = fmt_jerk(jr, jm, er, em) + eval_clearance_kv(clearance_fn, jt_after);
   if (g_csv)
     g_csv->row(stamp, "FINE", "EXECUTE", "SUCCESS",
                eef_step, fraction, static_cast<int>(jt_after.points.size()), last_t_after,
-               fmt_kv_metrics(cart_t_sec, exec_t_sec, travel_sum_rad, max_step_rad, perr, aerr,
-                              fmt_jerk(jr, jm, er, em)));
+               fmt_kv_metrics(cart_t_sec, exec_t_sec, travel_sum_rad, max_step_rad, perr, aerr, extra));
   return true;
 }
 
@@ -1550,6 +1605,45 @@ int main(int argc, char **argv)
   }
   const auto leaf_pos_world = pos_from_tf(Tw_leaf);
 
+  // One-shot clearance evaluator: snapshot the planning scene (octomap + floor + ACM)
+  // now — the octomap is frozen during leaf5 (cloud_gate off) — and measure the
+  // robot<->obstacle distance per trajectory waypoint at COARSE/FINE success.
+  ClearanceFn clearance_fn = nullptr;
+  {
+    auto scene_cli = app_node->create_client<moveit_msgs::srv::GetPlanningScene>("/get_planning_scene");
+    planning_scene::PlanningScenePtr clr_scene;
+    if (scene_cli->wait_for_service(std::chrono::seconds(3)))
+    {
+      auto req = std::make_shared<moveit_msgs::srv::GetPlanningScene::Request>();
+      req->components.components =
+          moveit_msgs::msg::PlanningSceneComponents::SCENE_SETTINGS |
+          moveit_msgs::msg::PlanningSceneComponents::ROBOT_STATE |
+          moveit_msgs::msg::PlanningSceneComponents::WORLD_OBJECT_GEOMETRY |
+          moveit_msgs::msg::PlanningSceneComponents::OCTOMAP |
+          moveit_msgs::msg::PlanningSceneComponents::TRANSFORMS |
+          moveit_msgs::msg::PlanningSceneComponents::ALLOWED_COLLISION_MATRIX;
+      auto far = scene_cli->async_send_request(req);
+      if (far.future.wait_for(std::chrono::seconds(5)) == std::future_status::ready)
+      {
+        try
+        {
+          clr_scene = std::make_shared<planning_scene::PlanningScene>(move_group.getRobotModel());
+          clr_scene->setPlanningSceneMsg(far.future.get()->scene);
+        }
+        catch (const std::exception& e)
+        {
+          RCLCPP_WARN(logger, "clearance: scene build failed (%s).", e.what());
+          clr_scene.reset();
+        }
+      }
+    }
+    if (clr_scene)
+      clearance_fn = [clr_scene](const trajectory_msgs::msg::JointTrajectory& jt, double& a, double& b)
+                     { compute_clearance(clr_scene, jt, a, b); };
+    else
+      RCLCPP_WARN(logger, "clearance: planning scene unavailable -> clearance disabled.");
+  }
+
   const bool do_coarse = (planning_mode != "ompl_direct");
   const bool fine_use_ompl = (planning_mode == "ompl_two_stage" || planning_mode == "ompl_direct");
 
@@ -1657,7 +1751,7 @@ int main(int argc, char **argv)
                                           "COARSE",
                                           coarse_max_tries, coarse_retry_sleep_sec,
                                           app_node->get_clock()->now(),
-                                          coarse_plan_samples, coarse_cand_eval))
+                                          coarse_plan_samples, coarse_cand_eval, clearance_fn))
     {
       RCLCPP_ERROR(logger, "COARSE failed.");
       if (g_csv && g_csv->enabled)
@@ -1745,7 +1839,7 @@ int main(int argc, char **argv)
                                                phase,
                                                1, 0.0,
                                                app_node->get_clock()->now(),
-                                               fine_plan_samples);
+                                               fine_plan_samples, nullptr, clearance_fn);
   }
   else
   {
@@ -1779,7 +1873,8 @@ int main(int argc, char **argv)
                                     fine_vel,
                                     fine_acc,
                                     p0_warn_rad,
-                                    app_node->get_clock()->now()))
+                                    app_node->get_clock()->now(),
+                                    clearance_fn))
       {
         fine_ok = true;
         break;
