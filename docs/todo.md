@@ -75,9 +75,16 @@
 
 未着手候補: `max_joint_step`閾値で跳び除外(なめらか化), OMPL最適化planner(RRT*等), ジャークスコア。
 
+### 評価指標・CSV【2026-06-17 実装済み ✅】
+- **CSV可読化**: `detail` の key=value を専用列へ自動展開（commit e6ae787）。
+- **ジャーク**: 関節 jerk_rms/jerk_max ＋ EE ee_jerk_rms/ee_jerk_max（計画軌跡ベース）。EE jerkが滑らかさをよく判別。
+  ※ jerk_maxは固定accel下でTOTG由来の定数(2.5)に張り付く＝速度可変時に有意化する想定で保持。
+  ※ 関節ノイズ等「実際の動き」を厳密評価する段では /joint_states 録画ベースに切替予定（現状は計画ベース）。
+- **クリアランス**: clearance_min(最危険)／clearance_mean(平均安全)。unpadded幾何距離・ACM考慮・負値保持（commit ce5da0a）。
+
 ### 将来マイルストーン
-- **評価指標の追加**：クリアランス性（障害物との最小距離）・ジャーク性（なめらかさ）を計測・記録できるようにする。
 - **軌跡可視化 GUI**：シミュレーション環境上に 10 試行分の軌跡を重ねて表示するアプリ（比較・動画用）。
+- 評価指標の発展：clearance/jerk を best-of-K の多目的選択スコアに組込む、実行(/joint_states)ベースのjerk。
 - **知覚駆動の `leaf_target` 推定**（現状は人手の static_transform_publisher で葉位置を事前付与）。
   RGB-D/点群から葉をセグメンテーションし **葉の中心＋法線（正面方向）を推定して `leaf_target` を動的算出** する知覚ノードを追加。
   leaf5 は `leaf_target` TF を読むだけなので **static publisher を知覚ノードに差し替えるだけのドロップイン交換**で移行可能（leaf5 無改修）。
