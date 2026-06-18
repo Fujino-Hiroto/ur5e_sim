@@ -49,6 +49,8 @@ CONDS=(
   "hy_base|hybrid|1|1|false"
   "hy_imp|hybrid|5|1|true"
   "os_imp|ompl_direct|1|5|false"
+  "hy_k5|hybrid|5|1|false"      # 対照: best-of-5 だが Cartesian先取りなし(travel最小選択)。hy_imp との差=先取り選択の寄与
+  "os_base|ompl_direct|1|1|false" # 対照: direct 単発ベースライン。os_imp(fine=5) との差=best-of-K の direct への効果
 )
 
 do_one_run(){
