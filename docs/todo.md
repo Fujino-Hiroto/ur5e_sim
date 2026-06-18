@@ -52,6 +52,16 @@
    （OMPL は確率的なので単発比較は不可。N試行統計が本筋）。
 4. 既存手動結果（ur_slam_ws/results）の扱い（集約 or 自動再現）を決定。
 
+### 本実験【2026-06-18 完了 ✅】
+- 6方式(ts_base/ts_f5/ts_cf/hy_base/hy_imp/os_imp) × 4noise × 10 = 240試行 完走。
+- 結果: `docs/experiment_results.md` / 生データ `results/leaf5_sweep.csv` / 要約 `results/sweep_summary.txt`。
+- 要点: best-of-K が two_stage を 42%→92% に救済。hybrid は最速・EEブレ最小だが最終位置~1cm。
+  one_stage は速いがEEジャーク過大。卒研two_stage(~65%/156s)比 +27pt・約2倍速。
+- 長時間運用で潰したバグ: arc_sweepハング(timeout化), /dev/shm fastrtps枯渇(毎試行掃除),
+  プロセス見かけ累積(pgrep誤カウント), TF起動レース(集計除外)。`scripts/run_sweep.sh` は再開可能。
+- 残課題: ① TODO-3 analyze_bench.py（箱ひげ図等の正式集計ツール。今回はアドホック集計）
+  ② GPU機＋密モデルで hybrid↔OMPL の逆転点を測る ③ 知覚駆動 leaf_target でノイズを効かせる。
+
 ### 当面の計画（2026-06-17 更新, ユーザ方針）
 - **マージ保留**：`fix/floor-collision-z0`（床z0+ACM, FINE-fraction選択）は main に未マージのまま温存
   （改善 vs 旧挙動の**比較実験・実験動画**を撮りたい可能性があるため）。
