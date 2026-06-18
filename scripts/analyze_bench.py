@@ -61,6 +61,7 @@ for rid in trial:
             if v is not None: met[c][k].append(v)
 
 def mean(v): return float(np.mean(v)) if v else 0.0
+def med(v):  return float(np.median(v)) if v else 0.0
 x = np.arange(len(CONDS)); labels=[LABEL[c] for c in CONDS]
 colors=['#c44','#4a8','#284','#48c','#26a','#a6a']
 
@@ -84,11 +85,12 @@ plt.title('Success rate by method x noise'); plt.legend(title='noise',fontsize=8
 plt.tight_layout(); plt.savefig(f"{OUT}/fig2_success_by_noise.png",dpi=130); plt.close()
 
 # Fig3: trade-offs (exec / travel / EE-jerk)
+# exec/travel は平均、jerkは裾が重い(外れ値)ので中央値で評価
 fig,axs=plt.subplots(1,3,figsize=(13,4))
-for ax,key,ttl,logy in [(axs[0],'exec','total exec time (s)',False),
-                        (axs[1],'travel','total joint travel (rad)',False),
-                        (axs[2],'ee_jerk_rms','EE jerk RMS (camera shake)',True)]:
-    ys=[mean(met[c][key]) for c in CONDS]
+for ax,key,ttl,logy,agg in [(axs[0],'exec','total exec time (s) [mean]',False,mean),
+                            (axs[1],'travel','total joint travel (rad) [mean]',False,mean),
+                            (axs[2],'ee_jerk_rms','EE jerk (camera shake) [MEDIAN]',False,med)]:
+    ys=[agg(met[c][key]) for c in CONDS]
     ax.bar(x,ys,color=colors)
     for i,v in enumerate(ys): ax.text(i,v,f"{v:.2f}" if v<10 else f"{v:.0f}",ha='center',va='bottom',fontsize=8)
     ax.set_xticks(x); ax.set_xticklabels(labels,fontsize=8); ax.set_title(ttl,fontsize=10)
