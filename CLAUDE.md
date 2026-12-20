@@ -16,6 +16,7 @@ UR5e アームの植物葉への Coarse-to-Fine アプローチ実験リポジ�
 | 全条件sweepベンチ(run_sweep.sh)の回し方・再開・監視・起動の落とし穴 | `docs/run_sweep_runbook.md` |
 | 方式比較(hybrid/OMPL)の結論・今後の最適化方針を把握したい | `docs/method_comparison_and_future.md` |
 | 本実験(240試行)の結果・方式比較の数値を見たい | `docs/experiment_results.md` |
+| exec_timeが数倍ばらつく原因(プランナ由来/IK由来)の分析を見たい | `docs/randomness_analysis.md` |
 
 ## 重要な注意事項
 
